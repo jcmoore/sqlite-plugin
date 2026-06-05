@@ -5,12 +5,14 @@
 
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_void};
+use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rusqlite::ffi;
 use sqlite_plugin::flags::{AccessFlags, LockLevel, OpenOpts};
 use sqlite_plugin::vars;
-use sqlite_plugin::vfs::{RegisterOpts, Vfs, VfsHandle, VfsResult};
+use sqlite_plugin::vfs::{RegisterOpts, UriParams, Vfs, VfsHandle, VfsResult};
 
 static VFS_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -216,4 +218,193 @@ fn xread_short_read_zero_fills_and_reports_status() {
         // Close so the FileWrapper's handle is dropped properly.
         (*methods).xClose.expect("xClose")(file_ptr);
     }
+}
+
+// ---------- URI parameters are available to xOpen/xAccess ----------
+
+#[derive(Default)]
+struct UriProbeState {
+    open_token: Option<String>,
+    access_token: Option<String>,
+}
+
+struct UriProbeVfs {
+    state: Arc<Mutex<UriProbeState>>,
+}
+
+impl UriProbeVfs {
+    fn token(uri: &UriParams<'_>) -> VfsResult<Option<String>> {
+        Ok(uri.get("token")?.map(|value| value.into_owned()))
+    }
+}
+
+impl Vfs for UriProbeVfs {
+    type Handle = ZeroHandle;
+
+    fn open(&self, _: Option<&str>, _: OpenOpts) -> VfsResult<Self::Handle> {
+        panic!("test should call open_uri")
+    }
+
+    fn open_uri(
+        &self,
+        _: Option<&str>,
+        uri: UriParams<'_>,
+        _: OpenOpts,
+    ) -> VfsResult<Self::Handle> {
+        self.state.lock().unwrap().open_token = Self::token(&uri)?;
+        Ok(ZeroHandle)
+    }
+
+    fn delete(&self, _: &str) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn access(&self, _: &str, _: AccessFlags) -> VfsResult<bool> {
+        panic!("test should call access_uri")
+    }
+
+    fn access_uri(&self, _: &str, uri: UriParams<'_>, _: AccessFlags) -> VfsResult<bool> {
+        self.state.lock().unwrap().access_token = Self::token(&uri)?;
+        Ok(true)
+    }
+
+    fn file_size(&self, _: &mut Self::Handle) -> VfsResult<usize> {
+        Ok(0)
+    }
+
+    fn truncate(&self, _: &mut Self::Handle, _: usize) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn write(&self, _: &mut Self::Handle, _: usize, d: &[u8]) -> VfsResult<usize> {
+        Ok(d.len())
+    }
+
+    fn read(&self, _: &mut Self::Handle, _: usize, _: &mut [u8]) -> VfsResult<usize> {
+        Ok(0)
+    }
+
+    fn lock(&self, _: &mut Self::Handle, _: LockLevel) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn unlock(&self, _: &mut Self::Handle, _: LockLevel) -> VfsResult<()> {
+        Ok(())
+    }
+
+    fn check_reserved_lock(&self, _: &mut Self::Handle) -> VfsResult<bool> {
+        Ok(false)
+    }
+
+    fn close(&self, _: Self::Handle) -> VfsResult<()> {
+        Ok(())
+    }
+}
+
+struct SqliteFilename(*const c_char);
+
+impl SqliteFilename {
+    fn new(database: &CString, params: &mut [*const c_char]) -> Self {
+        let journal = CString::new("").unwrap();
+        let wal = CString::new("").unwrap();
+        let filename = unsafe {
+            ffi::sqlite3_create_filename(
+                database.as_ptr(),
+                journal.as_ptr(),
+                wal.as_ptr(),
+                (params.len() / 2) as c_int,
+                params.as_mut_ptr(),
+            )
+        };
+        assert!(!filename.is_null(), "sqlite3_create_filename returned null");
+        Self(filename)
+    }
+}
+
+impl Drop for SqliteFilename {
+    fn drop(&mut self) {
+        unsafe { ffi::sqlite3_free_filename(self.0.cast_mut()) }
+    }
+}
+
+#[test]
+fn xopen_receives_uri_parameters() {
+    let name = unique_name("uriprobe_open");
+    let state = Arc::new(Mutex::new(UriProbeState::default()));
+    sqlite_plugin::vfs::register_static(
+        name.clone(),
+        UriProbeVfs { state: state.clone() },
+        RegisterOpts { make_default: false },
+    )
+    .expect("register");
+
+    unsafe {
+        let vfs = ffi::sqlite3_vfs_find(name.as_ptr());
+        assert!(!vfs.is_null(), "vfs not registered");
+        assert!((*vfs).szOsFile as usize <= core::mem::size_of::<FileBuf>());
+
+        let database = CString::new("uri-open.db").unwrap();
+        let token_key = CString::new("token").unwrap();
+        let token_value = CString::new("open-token").unwrap();
+        let mut params = [token_key.as_ptr(), token_value.as_ptr()];
+        let filename = SqliteFilename::new(&database, &mut params);
+
+        let mut buf = Box::new(FileBuf([0; 64]));
+        let file_ptr = (&raw mut buf.0).cast::<ffi::sqlite3_file>();
+        let rc = (*vfs).xOpen.expect("xOpen")(
+            vfs,
+            filename.0,
+            file_ptr,
+            ffi::SQLITE_OPEN_READWRITE | ffi::SQLITE_OPEN_CREATE | ffi::SQLITE_OPEN_URI,
+            ptr::null_mut(),
+        );
+        assert_eq!(rc, ffi::SQLITE_OK);
+
+        let methods = (*file_ptr).pMethods;
+        assert!(!methods.is_null());
+        (*methods).xClose.expect("xClose")(file_ptr);
+    }
+
+    assert_eq!(
+        state.lock().unwrap().open_token.as_deref(),
+        Some("open-token"),
+    );
+}
+
+#[test]
+fn xaccess_receives_uri_parameters() {
+    let name = unique_name("uriprobe_access");
+    let state = Arc::new(Mutex::new(UriProbeState::default()));
+    sqlite_plugin::vfs::register_static(
+        name.clone(),
+        UriProbeVfs { state: state.clone() },
+        RegisterOpts { make_default: false },
+    )
+    .expect("register");
+
+    unsafe {
+        let vfs = ffi::sqlite3_vfs_find(name.as_ptr());
+        assert!(!vfs.is_null(), "vfs not registered");
+
+        let database = CString::new("uri-access.db").unwrap();
+        let token_key = CString::new("token").unwrap();
+        let token_value = CString::new("access-token").unwrap();
+        let mut params = [token_key.as_ptr(), token_value.as_ptr()];
+        let filename = SqliteFilename::new(&database, &mut params);
+
+        let mut exists = 0;
+        let rc = (*vfs).xAccess.expect("xAccess")(
+            vfs,
+            filename.0,
+            ffi::SQLITE_ACCESS_EXISTS,
+            &mut exists,
+        );
+        assert_eq!(rc, ffi::SQLITE_OK);
+        assert_eq!(exists, 1);
+    }
+
+    assert_eq!(
+        state.lock().unwrap().access_token.as_deref(),
+        Some("access-token"),
+    );
 }

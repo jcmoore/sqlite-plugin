@@ -39,6 +39,27 @@ pub type SqliteErr = i32;
 
 pub type VfsResult<T> = Result<T, SqliteErr>;
 
+pub struct UriParams<'a> {
+    api: &'a SqliteApi,
+    filename: *const c_char,
+}
+
+impl UriParams<'_> {
+    pub fn get<'a>(&self, name: &str) -> VfsResult<Option<Cow<'a, str>>> {
+        if self.filename.is_null() {
+            return Ok(None);
+        }
+
+        let name = CString::new(name).map_err(|_| vars::SQLITE_INTERNAL)?;
+        let value = unsafe { (self.api.uri_parameter)(self.filename, name.as_ptr()) };
+        if value.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(unsafe { CStr::from_ptr(value).to_string_lossy() }))
+        }
+    }
+}
+
 // FileWrapper needs to be repr(C) and have sqlite3_file as it's first member
 // because it's a "subclass" of sqlite3_file
 #[repr(C)]
@@ -152,6 +173,19 @@ pub trait Vfs: Send + Sync {
     fn delete(&self, path: &str) -> VfsResult<()>;
     fn access(&self, path: &str, flags: AccessFlags) -> VfsResult<bool>;
 
+    fn open_uri(
+        &self,
+        path: Option<&str>,
+        _uri: UriParams<'_>,
+        opts: OpenOpts,
+    ) -> VfsResult<Self::Handle> {
+        self.open(path, opts)
+    }
+
+    fn access_uri(&self, path: &str, _uri: UriParams<'_>, flags: AccessFlags) -> VfsResult<bool> {
+        self.access(path, flags)
+    }
+
     // file operations
     fn file_size(&self, handle: &mut Self::Handle) -> VfsResult<usize>;
     fn truncate(&self, handle: &mut Self::Handle, size: usize) -> VfsResult<()>;
@@ -251,6 +285,8 @@ pub struct SqliteApi {
     mprintf: unsafe extern "C" fn(arg1: *const c_char, ...) -> *mut c_char,
     log: unsafe extern "C" fn(arg1: c_int, arg2: *const c_char, ...),
     libversion_number: unsafe extern "C" fn() -> c_int,
+    uri_parameter:
+        unsafe extern "C" fn(arg1: ffi::sqlite3_filename, arg2: *const c_char) -> *const c_char,
 }
 
 impl SqliteApi {
@@ -262,6 +298,7 @@ impl SqliteApi {
             mprintf: ffi::sqlite3_mprintf,
             log: ffi::sqlite3_log,
             libversion_number: ffi::sqlite3_libversion_number,
+            uri_parameter: ffi::sqlite3_uri_parameter,
         }
     }
 
@@ -276,6 +313,7 @@ impl SqliteApi {
             mprintf: api.mprintf.ok_or(vars::SQLITE_INTERNAL)?,
             log: api.log.ok_or(vars::SQLITE_INTERNAL)?,
             libversion_number: api.libversion_number.ok_or(vars::SQLITE_INTERNAL)?,
+            uri_parameter: api.uri_parameter.ok_or(vars::SQLITE_INTERNAL)?,
         })
     }
 
@@ -431,10 +469,13 @@ unsafe extern "C" fn x_open<T: Vfs>(
     fallible(|| {
         let opts = flags.into();
         let name = unsafe { lossy_cstr(z_name) }.ok();
-        let vfs = unwrap_vfs!(p_vfs, T)?;
-        let handle = vfs.open(name.as_ref().map(|s| s.as_ref()), opts)?;
-
         let appdata = unwrap_appdata!(p_vfs, T)?;
+        let uri = UriParams {
+            api: &appdata.sqlite_api,
+            filename: z_name,
+        };
+        let vfs = unwrap_vfs!(p_vfs, T)?;
+        let handle = vfs.open_uri(name.as_ref().map(|s| s.as_ref()), uri, opts)?;
 
         if let Some(p_out_flags) = unsafe { p_out_flags.as_mut() } {
             let mut out_flags = flags;
@@ -486,8 +527,13 @@ unsafe extern "C" fn x_access<T: Vfs>(
 ) -> c_int {
     fallible(|| {
         let name = unsafe { lossy_cstr(z_name)? };
+        let appdata = unwrap_appdata!(p_vfs, T)?;
+        let uri = UriParams {
+            api: &appdata.sqlite_api,
+            filename: z_name,
+        };
         let vfs = unwrap_vfs!(p_vfs, T)?;
-        let result = vfs.access(&name, flags.into())?;
+        let result = vfs.access_uri(&name, uri, flags.into())?;
         let out = unsafe { p_res_out.as_mut() }.ok_or(vars::SQLITE_IOERR_ACCESS)?;
         *out = result as i32;
         Ok(vars::SQLITE_OK)
